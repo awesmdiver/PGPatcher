@@ -20,6 +20,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # MSVC / Windows SDK
 #
 add_compile_options("/Zc:__cplusplus")
+# The binaries record only the PDB's file name, not the folder they were built in. A debugger or a stack trace still
+# finds a PDB that sits next to its binary.
+add_link_options("/PDBALTPATH:%_PDB%")
 if (POLICY CMP0141)
   cmake_policy(SET CMP0141 NEW)
   set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<IF:$<AND:$<C_COMPILER_ID:MSVC>,$<CXX_COMPILER_ID:MSVC>>,$<$<CONFIG:Debug,RelWithDebInfo>:EditAndContinue>,$<$<CONFIG:Debug,RelWithDebInfo>:ProgramDatabase>>")

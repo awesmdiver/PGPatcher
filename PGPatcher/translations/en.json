@@ -114,7 +114,7 @@
       "title": "Global Patchers",
       "recalculateBounds": {
         "label": "Recalculate Bounds",
-        "tooltip": "Recalculates the bounds of every mesh PG outputs, and the OBND of the tree and grass records using them, even when their mesh is not output. TexGen reads the OBND to pick the trees and grass that get LOD billboards. Edits plugin records."
+        "tooltip": "Recalculates the bounding sphere of the meshes PG outputs when it is wrong, and the OBND of the tree and grass records using them, even when their mesh is not output. TexGen reads the OBND to pick the trees and grass that get LOD billboards. Edits plugin records."
       }
     },
     "buttons": {
@@ -149,9 +149,13 @@
         "label": "Enable Trace Logging",
         "tooltip": "Enables trace logging in the output log (very verbose)"
       },
-      "pgliteMode": {
-        "label": "PGLite Mode",
-        "tooltip": "Enabling this tells PGPatcher to only patch what is necessary for 3rd party tools"
+      "patchShapeData": {
+        "label": "Patch BodySlide ShapeData",
+        "tooltip": "You only need this if you want to visualize patched shapes in Outfit Studio, otherwise it is not needed for gameplay"
+      },
+      "generateDynDOLOD": {
+        "label": "Only Generate DynDOLOD Files (For PGLite Users)",
+        "tooltip": "Generate files needed for a DynDOLOD generation (Only required for PBR users)"
       }
     },
     "browse": {
@@ -455,6 +459,16 @@
       "allowlist": "If any rules exist here, only meshes matching them will be patched. Enter path to mesh like \"meshes/armor/helmet.nif\" or use wildcards (* is the wildcard) to allowlist entire folders/files.",
       "blocklist": "Any meshes matching rules here will not be patched. Enter path to mesh like \"meshes/armor/helmet.nif\" or use wildcards (* is the wildcard) to blocklist entire folders/files."
     },
+    "console": {
+      "blockHelp": "Adds the mesh of the selected object to the PGLite mesh blocklist",
+      "allowHelp": "Removes the mesh of the selected object from the PGLite mesh blocklist",
+      "noMesh": "No object with a mesh is selected. Click an object while the console is open, then run the command again.",
+      "blocked": "Added %s to the PGLite mesh blocklist. It takes effect after Apply in the PGLite menu or at the next game start.",
+      "allowed": "Removed %s from the PGLite mesh blocklist. It takes effect after Apply in the PGLite menu or at the next game start.",
+      "alreadyBlocked": "%s is already on the PGLite mesh blocklist.",
+      "notBlocked": "%s has no rule of its own on the PGLite mesh blocklist.",
+      "notWritten": "The PGLite settings could not be written, see the log. The blocklist is unchanged."
+    },
     "textureRules": {
       "description": "Use this to tell PGLite what type of texture something is if the auto detection is wrong (very rare). Enter the full path to the texture like \"textures/armor/helmet.dds\" and select the type of texture. Wildcards are NOT supported here. A texture can be ignored by setting it to \"unknown\"."
     },
@@ -480,7 +494,7 @@
       "notice": "PGLite is disabled because %s.",
       "addressLibraryMissing": "the Address Library for this game version is missing (%s)",
       "noMessaging": "the SKSE messaging interface is unavailable",
-      "offlineOutput": "an offline PGPatcher output that was not generated in PGLite Mode is in the load order; generate it again with PGLite Mode enabled, or disable the mod",
+      "offlineOutput": "an offline PGPatcher output that was not generated with the Only Generate DynDOLOD Files option is in the load order; generate it again with that option enabled, or disable the mod",
       "autoParallax": "Auto Parallax is installed, which edits the same materials",
       "noShaderFramework": "neither Community Shaders nor ENB is loaded, and the patched materials need one of them",
       "initializationFailed": "its initialization failed: %s",

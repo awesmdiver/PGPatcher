@@ -135,6 +135,7 @@ void PGPatcher::patchMeshes(const bool& shouldMultithread,
                             const std::unordered_set<PGPlugin::ModelRecordType>& allowedModelRecTypes,
                             const bool& checkAllowedRecTypes,
                             const bool& excludeFacegens,
+                            const bool& shouldPatchShapeData,
                             const bool& isPGLiteMode,
                             const std::function<void(size_t,
                                                      size_t)>& progressCallback,
@@ -147,7 +148,7 @@ void PGPatcher::patchMeshes(const bool& shouldMultithread,
     pgd->waitForCMClassification();
 
     // PGLite mode patches the uses of the record types DynDOLOD scans, within the allowed ones, and nothing that has
-    // no plugin use (the BodySlide ShapeData meshes aside, which patchNIF() keeps).
+    // no plugin use (the BodySlide ShapeData meshes aside, which patchNIF() patches when shouldPatchShapeData is set).
     std::unordered_set<PGPlugin::ModelRecordType> recTypes = allowedModelRecTypes;
     bool shouldCheckRecTypes = checkAllowedRecTypes;
     bool shouldForceBasePatch = forceBasePatch;
@@ -218,6 +219,7 @@ void PGPatcher::patchMeshes(const bool& shouldMultithread,
                             &recTypes,
                             &shouldCheckRecTypes,
                             &excludeFacegens,
+                            &shouldPatchShapeData,
                             &isPGLiteMode,
                             &shouldRecalculateBounds,
                             &dryRun] {
@@ -227,6 +229,7 @@ void PGPatcher::patchMeshes(const bool& shouldMultithread,
                                              recTypes,
                                              shouldCheckRecTypes,
                                              excludeFacegens,
+                                             shouldPatchShapeData,
                                              isPGLiteMode,
                                              shouldRecalculateBounds,
                                              dryRun));
@@ -365,19 +368,63 @@ void PGPatcher::resetRunState()
     }
 }
 
-void PGPatcher::deleteOutputDir(const bool& preOutput,
-                                const bool& shouldKeepIncrementalOutput)
+namespace {
+const std::unordered_set<std::filesystem::path>& outputFoldersToDelete()
 {
-    static const std::unordered_set<std::filesystem::path> foldersToDelete
+    static const std::unordered_set<std::filesystem::path> folders
         = { "meshes", "textures", "calientetools", "pbrnifpatcher", "lightplacer", "pbrtexturesets" };
+    return folders;
+}
+
+const std::unordered_set<std::filesystem::path>& outputFilesToDelete()
+{
     static const std::filesystem::path updateCacheFile = boost::to_lower_copy(PGRunCache::s_cacheFilename.wstring());
     static const std::filesystem::path updateCacheTempFile = updateCacheFile.wstring() + L".tmp";
     static const std::filesystem::path stockRecordsFile
         = boost::to_lower_copy(std::wstring(PGPlugin::stockRecordsFile));
-    static const std::unordered_set<std::filesystem::path> filesToDelete
+    static const std::unordered_set<std::filesystem::path> files
         = { "pgpatcher.esp", "parallaxgen_diff.json", stockRecordsFile, updateCacheFile, updateCacheTempFile };
-    static const std::vector<std::pair<std::wstring, std::wstring>> filesToDeleteParseRules = { { L"pg_", L".esp" } };
-    static const std::unordered_set<std::filesystem::path> filesToIgnore = { "meta.ini" };
+    return files;
+}
+
+bool isNumberedOutputPlugin(const std::filesystem::path& lowerName)
+{
+    return boost::starts_with(lowerName.wstring(), L"pg_") && boost::ends_with(lowerName.wstring(), L".esp");
+}
+}
+
+std::vector<std::filesystem::path> PGPatcher::unknownOutputEntries(const std::filesystem::path& outputDir)
+{
+    static const std::unordered_set<std::filesystem::path> filesToTolerate = { "meta.ini", "pgpatcher_output.zip" };
+
+    std::vector<std::filesystem::path> unknown;
+    if (!std::filesystem::exists(outputDir) || !std::filesystem::is_directory(outputDir))
+        return unknown;
+
+    for (const auto& entry : std::filesystem::directory_iterator(outputDir)) {
+        const std::filesystem::path entryFilename = boost::to_lower_copy(entry.path().filename().wstring());
+
+        if (isNumberedOutputPlugin(entryFilename))
+            continue;
+
+        if (entry.is_regular_file()
+            && (outputFilesToDelete().contains(entryFilename) || filesToTolerate.contains(entryFilename)))
+            continue;
+
+        if (entry.is_directory() && outputFoldersToDelete().contains(entryFilename))
+            continue;
+
+        unknown.push_back(entry.path().filename());
+    }
+
+    std::ranges::sort(unknown);
+    return unknown;
+}
+
+bool PGPatcher::deleteOutputDir(const bool& preOutput,
+                                const bool& shouldKeepIncrementalOutput)
+{
+    static const std::filesystem::path updateCacheFile = boost::to_lower_copy(PGRunCache::s_cacheFilename.wstring());
     static const std::unordered_set<std::filesystem::path> filesToDeletePreOutput = { "pgpatcher_output.zip" };
 
     // Kept when updating a previous output incrementally.
@@ -385,39 +432,23 @@ void PGPatcher::deleteOutputDir(const bool& preOutput,
         = { "meshes", "textures", "calientetools" };
     static const std::unordered_set<std::filesystem::path> filesToKeepIncremental = { updateCacheFile };
 
+    const auto& foldersToDelete = outputFoldersToDelete();
+    const auto& filesToDelete = outputFilesToDelete();
+
     const auto outputDir = PGGlobals::pgd()->generatedPath();
     if (!std::filesystem::exists(outputDir) || !std::filesystem::is_directory(outputDir))
-        return;
+        return true;
+
+    if (!unknownOutputEntries(outputDir).empty()) {
+        Logger::critical("Output directory has non-PGPatcher related files. The output directory should only contain "
+                         "files generated by PGPatcher or empty. Exiting.");
+        return false;
+    }
 
     std::vector<std::filesystem::path> filesToDeleteParsed;
     for (const auto& entry : std::filesystem::directory_iterator(outputDir)) {
-        const std::filesystem::path entryFilename = boost::to_lower_copy(entry.path().filename().wstring());
-
-        bool outerContinue = false;
-        for (const auto& [filesToDeleteStartsWith, filesToDeleteEndsWith] : filesToDeleteParseRules) {
-            if (boost::starts_with(entryFilename.wstring(), filesToDeleteStartsWith)
-                && boost::ends_with(entryFilename.wstring(), filesToDeleteEndsWith)) {
-                filesToDeleteParsed.push_back(entry.path().filename());
-                outerContinue = true;
-                break;
-            }
-        }
-
-        if (outerContinue)
-            continue;
-
-        if (entry.is_regular_file()
-            && (filesToDelete.contains(entryFilename) || filesToIgnore.contains(entryFilename)
-                || filesToDeletePreOutput.contains(entryFilename))) {
-            continue;
-        }
-
-        if (entry.is_directory() && foldersToDelete.contains(entryFilename))
-            continue;
-
-        Logger::critical("Output directory has non-PGPatcher related files. The output directory should only contain "
-                         "files generated by PGPatcher or empty. Exiting.");
-        return;
+        if (isNumberedOutputPlugin(boost::to_lower_copy(entry.path().filename().wstring())))
+            filesToDeleteParsed.push_back(entry.path().filename());
     }
 
     if (shouldKeepIncrementalOutput) {
@@ -457,8 +488,10 @@ void PGPatcher::deleteOutputDir(const bool& preOutput,
         }
     } catch (const std::exception& e) {
         Logger::critical("Failed to delete old output files: {}", e.what());
-        return;
+        return false;
     }
+
+    return true;
 }
 
 bool PGPatcher::isOutputEmpty()
@@ -549,6 +582,7 @@ TaskTracker::Result PGPatcher::patchNIF(const std::filesystem::path& nifPath,
                                         const std::unordered_set<PGPlugin::ModelRecordType>& allowedModelRecTypes,
                                         const bool& checkAllowedRecTypes,
                                         const bool& excludeFacegens,
+                                        const bool& shouldPatchShapeData,
                                         const bool& isPGLiteMode,
                                         const bool& shouldRecalculateBounds,
                                         const bool& dryRun)
@@ -591,8 +625,14 @@ TaskTracker::Result PGPatcher::patchNIF(const std::filesystem::path& nifPath,
         return TaskTracker::Result::Success;
     }
 
-    // BodySlide ShapeData never appears in plugins either, so it is always patched for a dummy use like facegen.
+    // BodySlide ShapeData never appears in plugins either, so it is patched for a dummy use like facegen. Only Outfit
+    // Studio shows it: the game loads the meshes BodySlide builds from it.
     const bool isBodySlideShapeData = PGNIFUtil::isBodySlideShapeDataMesh(nifPath);
+    if (isBodySlideShapeData && !shouldPatchShapeData) {
+        Logger::trace(L"Skipping NIF patching for BodySlide ShapeData mesh (ShapeData patching disabled): {}",
+                      nifPath.wstring());
+        return TaskTracker::Result::Success;
+    }
 
     if (nifCache.meshUses.empty() && !forceBasePatch && !isFacegen && !isBodySlideShapeData) {
         Logger::trace(L"Skipping NIF patching for mesh with no plugin uses: {}", nifPath.wstring());

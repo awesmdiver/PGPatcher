@@ -604,6 +604,31 @@ TEST_F(PGMeshPermutationTrackerTest,
 }
 
 TEST_F(PGMeshPermutationTrackerTest,
+       RecalculatedBoundingSpheresLeaveAnIgnoredShapeAlone)
+{
+    const nifly::BoundingSphere stale(nifly::Vector3(500, 500, 500), 1);
+    NIFBuilder builder;
+    auto* ignored = builder.addShape("Ignored", stoneTextures());
+    ignored->SetBounds(stale);
+    builder.addBooleanExtraData(ignored, "PG_IGNORE", true);
+    builder.addShape("Patched", stoneTextures())->SetBounds(stale);
+
+    PGMeshPermutationTracker tracker(meshPath);
+    tracker.load(std::make_shared<nifly::NifFile>(builder.nif()), 0);
+    stageWithTexture(tracker, "textures\\a\\patched.dds", 1);
+    ASSERT_EQ(tracker.commitMesh(s_useA, false, { }, { 0, 1 }), CommitResult::Added);
+    tracker.saveMeshes(true, false);
+    waitForFiles();
+
+    const auto saved = PGNIFUtil::loadNIFFromBytes(FileUtil::fileBytes(outDir() / meshPath));
+    ASSERT_EQ(saved.GetShapes().size(), 2U);
+    for (auto* const shape : saved.GetShapes()) {
+        const float expectedCenter = shape->name.get() == "Ignored" ? 500 : 0.5F;
+        EXPECT_NEAR(shape->GetBounds().center.x, expectedCenter, 1e-3F) << shape->name.get();
+    }
+}
+
+TEST_F(PGMeshPermutationTrackerTest,
        SavedMeshesGetTheirBoundingSpheresRecalculatedWhenAsked)
 {
     NIFBuilder builder;
@@ -623,6 +648,86 @@ TEST_F(PGMeshPermutationTrackerTest,
     EXPECT_NEAR(bounds.center.y, 0.5F, 1e-3F);
     EXPECT_NEAR(bounds.center.z, 0, 1e-3F);
     EXPECT_NEAR(bounds.radius, std::sqrt(0.5F), 1e-3F);
+}
+
+TEST_F(PGMeshPermutationTrackerTest,
+       RecalculatingBoundingSpheresKeepsOneThatHoldsTheVerticesAndFitsThem)
+{
+    // Holds the unit quad, its center is not the quad's, and it is only a little larger than needed.
+    NIFBuilder builder;
+    builder.addShape("Fine", stoneTextures())->SetBounds(nifly::BoundingSphere(nifly::Vector3(0.3F, 0.5F, 0), 0.87F));
+
+    PGMeshPermutationTracker tracker(meshPath);
+    tracker.load(std::make_shared<nifly::NifFile>(builder.nif()), 0);
+    stageWithTexture(tracker, "textures\\a\\patched.dds");
+    ASSERT_EQ(tracker.commitMesh(s_useA, false, { }, { 0 }), CommitResult::Added);
+    tracker.saveMeshes(true, false);
+    waitForFiles();
+
+    const auto saved = PGNIFUtil::loadNIFFromBytes(FileUtil::fileBytes(outDir() / meshPath));
+    const auto bounds = saved.GetShapes().at(0)->GetBounds();
+    EXPECT_NEAR(bounds.center.x, 0.3F, 1e-3F);
+    EXPECT_NEAR(bounds.radius, 0.87F, 1e-3F);
+}
+
+TEST_F(PGMeshPermutationTrackerTest,
+       RecalculatingBoundingSpheresReplacesOneThatIsMuchTooLarge)
+{
+    NIFBuilder builder;
+    builder.addShape("Huge", stoneTextures())->SetBounds(nifly::BoundingSphere(nifly::Vector3(0.5F, 0.5F, 0), 5));
+
+    PGMeshPermutationTracker tracker(meshPath);
+    tracker.load(std::make_shared<nifly::NifFile>(builder.nif()), 0);
+    stageWithTexture(tracker, "textures\\a\\patched.dds");
+    ASSERT_EQ(tracker.commitMesh(s_useA, false, { }, { 0 }), CommitResult::Added);
+    tracker.saveMeshes(true, false);
+    waitForFiles();
+
+    const auto saved = PGNIFUtil::loadNIFFromBytes(FileUtil::fileBytes(outDir() / meshPath));
+    EXPECT_NEAR(saved.GetShapes().at(0)->GetBounds().radius, std::sqrt(0.5F), 1e-3F);
+}
+
+TEST_F(PGMeshPermutationTrackerTest,
+       RecalculatingBoundingSpheresReplacesOneThatLeavesAVertexOut)
+{
+    // Large enough, but the quad's far corners are outside of it
+    NIFBuilder builder;
+    builder.addShape("Off", stoneTextures())->SetBounds(nifly::BoundingSphere(nifly::Vector3(-0.5F, -0.5F, 0), 0.8F));
+
+    PGMeshPermutationTracker tracker(meshPath);
+    tracker.load(std::make_shared<nifly::NifFile>(builder.nif()), 0);
+    stageWithTexture(tracker, "textures\\a\\patched.dds");
+    ASSERT_EQ(tracker.commitMesh(s_useA, false, { }, { 0 }), CommitResult::Added);
+    tracker.saveMeshes(true, false);
+    waitForFiles();
+
+    const auto saved = PGNIFUtil::loadNIFFromBytes(FileUtil::fileBytes(outDir() / meshPath));
+    const auto bounds = saved.GetShapes().at(0)->GetBounds();
+    EXPECT_NEAR(bounds.center.x, 0.5F, 1e-3F);
+    EXPECT_NEAR(bounds.radius, std::sqrt(0.5F), 1e-3F);
+}
+
+TEST_F(PGMeshPermutationTrackerTest,
+       ReplacedBoundingSpheresAreCenteredOnTheMiddleOfTheBoxAroundTheVertices)
+{
+    // For these vertices a tight fitting sphere is centered at y = 3.17, the box is centered at y = 4.5
+    NIFBuilder builder;
+    auto* shape = builder.addShape("Skewed", stoneTextures());
+    builder.nif().SetVertsForShape(shape, { { 0, 0, 0 }, { 10, 0, 0 }, { 0, 3, 0 }, { 4, 9, 0 } });
+    shape->SetBounds(nifly::BoundingSphere(nifly::Vector3(500, 500, 500), 1));
+
+    PGMeshPermutationTracker tracker(meshPath);
+    tracker.load(std::make_shared<nifly::NifFile>(builder.nif()), 0);
+    stageWithTexture(tracker, "textures\\a\\patched.dds");
+    ASSERT_EQ(tracker.commitMesh(s_useA, false, { }, { 0 }), CommitResult::Added);
+    tracker.saveMeshes(true, false);
+    waitForFiles();
+
+    const auto saved = PGNIFUtil::loadNIFFromBytes(FileUtil::fileBytes(outDir() / meshPath));
+    const auto bounds = saved.GetShapes().at(0)->GetBounds();
+    EXPECT_NEAR(bounds.center.x, 5.0F, 1e-3F);
+    EXPECT_NEAR(bounds.center.y, 4.5F, 1e-3F);
+    EXPECT_NEAR(bounds.radius, std::sqrt(25.0F + 20.25F), 1e-3F);
 }
 
 TEST(PGMeshPermutationTrackerStaticTest,

@@ -248,6 +248,40 @@ nlohmann::json PGModManager::json()
     return json;
 }
 
+auto PGModManager::modStates() const -> std::unordered_map<std::wstring,
+                                                           ModState>
+{
+    std::unordered_map<std::wstring, ModState> states;
+    states.reserve(m_modMap.size());
+    for (const auto& [modName, mod] : m_modMap) {
+        const std::shared_lock<std::shared_mutex> modLock(mod->mutex);
+        states.emplace(modName,
+                       ModState {
+                           .isEnabled = mod->isEnabled,
+                           .priority = mod->priority,
+                           .areMeshesIgnored = mod->areMeshesIgnored,
+                       });
+    }
+
+    return states;
+}
+
+void PGModManager::setModStates(const std::unordered_map<std::wstring,
+                                                         ModState>& states) const
+{
+    for (const auto& [modName, state] : states) {
+        const auto it = m_modMap.find(modName);
+        if (it == m_modMap.end())
+            continue;
+
+        const auto& mod = it->second;
+        const std::unique_lock<std::shared_mutex> modLock(mod->mutex);
+        mod->isEnabled = state.isEnabled;
+        mod->priority = state.priority;
+        mod->areMeshesIgnored = state.areMeshesIgnored;
+    }
+}
+
 void PGModManager::populateModFileMapVortex(const std::filesystem::path& deploymentDir)
 {
     // Required file is vortex.deployment.json in the data folder.
@@ -285,10 +319,12 @@ void PGModManager::populateModFileMapVortex(const std::filesystem::path& deploym
     for (const auto& file : vortexDeployment["files"]) {
         const auto relPath = std::filesystem::path(StringUtil::utf8toUTF16(file["relPath"].get<std::string>()));
 
-        // Check if relPath is within s_foldersToMap.
+        // Check if relPath is within s_foldersToMap, or is an archive at the top level: like for Mod Organizer 2, the
+        // archives are mapped so that the files in them can be traced back to their mod (modByFileSmart()).
         // Get the first path component of relPath.
         const auto relPathStr = boost::to_lower_copy(relPath.begin()->wstring());
-        if (!PGGlobals::s_foldersToMap.contains(relPathStr)) {
+        const bool isArchive = !relPath.has_parent_path() && boost::iequals(relPath.extension().wstring(), L".bsa");
+        if (!isArchive && !PGGlobals::s_foldersToMap.contains(relPathStr)) {
             // Skip if not mapping from this folder.
             continue;
         }

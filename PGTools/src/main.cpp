@@ -2,8 +2,10 @@
 #include "PGDirectory.hpp"
 #include "PGGlobals.hpp"
 #include "PGModManager.hpp"
+#include "PGParams.hpp"
 #include "PGPatcher.hpp"
 #include "PGPlugin.hpp"
+#include "PGRunCache.hpp"
 #include "common/BethesdaGame.hpp"
 #include "patchers/PatcherMeshGlobalParticleLightsToLP.hpp"
 #include "patchers/PatcherMeshPostFixSSS.hpp"
@@ -46,6 +48,7 @@
 #include <fstream>
 #include <ios>
 #include <iostream>
+#include <sstream>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -144,6 +147,11 @@ struct PGToolsCLIArgs {
         bool considerAllMeshes = false;
     } Conflicts;
 
+    struct CheckOutput {
+        CLI::App* subCommand = nullptr;
+        filesystem::path output;
+    } CheckOutput;
+
     struct GenDiffBlocks {
         CLI::App* subCommand = nullptr;
         filesystem::path original;
@@ -181,8 +189,17 @@ struct PGProcessingSettings {
     // the real GUI's own initLogger() is driven entirely by these two settings.json fields.
     bool enableDebugLogging = false;
     bool enableTraceLogging = false;
+    bool enableModDevMode = false;
+    bool multithread = true;
+    // "Only Generate DynDOLOD Files (For PGLite Users)". The GUI only honours it with TruePBR on.
+    bool isPGLiteMode = false;
+    // True without a settings.json (upstream pgtools' own behaviour); with one, the GUI's setting decides.
+    bool shouldPatchShapeData = true;
+    PGPlugin::PluginLang pluginLang = PGPlugin::PluginLang::English;
 };
 
+// Uses PGPatcher's own settings reader (PGParams, the one the GUI loads settings.json with), so a key the GUI
+// learns to read is read the same way here: same slash and case rules for mesh and texture rules, same defaults.
 auto readProcessingSettings(const filesystem::path& cfgDir) -> PGProcessingSettings
 {
     PGProcessingSettings out;
@@ -198,49 +215,83 @@ auto readProcessingSettings(const filesystem::path& cfgDir) -> PGProcessingSetti
         return out;
     }
 
-    if (!settingsJSON.contains("params") || !settingsJSON["params"].contains("processing")) {
+    if (!settingsJSON.contains("params")) {
         return out;
     }
-    const auto& proc = settingsJSON["params"]["processing"];
 
-    if (proc.contains("blocklist")) {
-        for (const auto& item : proc["blocklist"]) {
-            out.blockList.push_back(StringUtil::utf8toUTF16(item.get<string>()));
-        }
-    }
-    if (proc.contains("allowlist")) {
-        for (const auto& item : proc["allowlist"]) {
-            out.allowList.push_back(StringUtil::utf8toUTF16(item.get<string>()));
-        }
-    }
-    if (proc.contains("texturemaps")) {
-        for (const auto& item : proc["texturemaps"].items()) {
-            out.textureMaps.emplace_back(StringUtil::utf8toUTF16(item.key()),
-                                         PGEnums::texTypeFromStr(item.value().get<string>()));
-        }
-    }
-    if (proc.contains("vanillabsalist")) {
-        for (const auto& item : proc["vanillabsalist"]) {
-            out.vanillaBSAList.push_back(StringUtil::utf8toUTF16(item.get<string>()));
-        }
-    }
-    // Matches PGConfig.cpp's own load logic exactly: only replace the default set if the key is
-    // actually present (clear first, same as the GUI's own loader) -- an absent key keeps the
-    // struct's own default (PGPlugin::defaultRecTypeSet()), not an empty set.
-    if (proc.contains("allowedmodelrecordtypes")) {
-        out.allowedModelRecTypes.clear();
-        for (const auto& item : proc["allowedmodelrecordtypes"]) {
-            out.allowedModelRecTypes.insert(PGPlugin::recTypeFromString(item.get<string>()));
-        }
-    }
-    if (proc.contains("enabledebuglogging")) {
-        out.enableDebugLogging = proc["enabledebuglogging"].get<bool>();
-    }
-    if (proc.contains("enabletracelogging")) {
-        out.enableTraceLogging = proc["enabletracelogging"].get<bool>();
-    }
+    PGParams::replaceForwardSlashes(settingsJSON);
+    PGParams params;
+    params.readJSON(settingsJSON["params"]);
+
+    out.blockList = params.processing.blockList;
+    out.allowList = params.processing.allowList;
+    out.textureMaps = params.processing.textureMaps;
+    out.vanillaBSAList = params.processing.vanillaBSAList;
+    out.allowedModelRecTypes = params.processing.allowedModelRecordTypes;
+    out.enableDebugLogging = params.processing.enableDebugLogging;
+    out.enableTraceLogging = params.processing.enableTraceLogging;
+    out.enableModDevMode = params.processing.enableModDevMode;
+    out.multithread = params.processing.multithread;
+    out.isPGLiteMode = params.processing.isPGLiteMode;
+    out.shouldPatchShapeData = params.processing.shouldPatchShapeData;
+    out.pluginLang = params.output.pluginLang;
 
     return out;
+}
+
+// The PGPatcher version that wrote an output folder, from the header of its update cache ("PGRC", u32 format
+// version, u32 length, version text). Only the PGPatcher program writes that file. Empty when there is none.
+auto outputWriterVersion(const filesystem::path& outputDir) -> string
+{
+    ifstream file(outputDir / PGRunCache::s_cacheFilename, ios::binary);
+    array<char, 4> magic {};
+    uint32_t formatVersion = 0;
+    uint32_t length = 0;
+    constexpr uint32_t maxVersionLength = 64;
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
+    if (!file.read(magic.data(), magic.size()) || string(magic.data(), magic.size()) != "PGRC"
+        || !file.read(reinterpret_cast<char*>(&formatVersion), sizeof(formatVersion))
+        || !file.read(reinterpret_cast<char*>(&length), sizeof(length)) || length == 0 || length > maxVersionLength)
+        return { };
+    // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
+
+    string version(length, '\0');
+    if (!file.read(version.data(), length))
+        return { };
+    return version;
+}
+
+// Major, minor and patch of "2.4.1" or "2.4.1-pre3". Zeros for what is not a number.
+auto versionNumbers(const string& version) -> array<int, 3>
+{
+    array<int, 3> numbers {};
+    istringstream stream(version);
+    for (auto& number : numbers) {
+        if (!(stream >> number) || stream.get() != '.')
+            break;
+    }
+    return numbers;
+}
+
+constexpr int EXIT_OUTPUT_BLOCKED = 3;
+
+// Looks at the output folder without touching it. Each thing in the way is printed as one line a caller can read:
+// "PGOUTPUT newer <version>" and "PGOUTPUT unknown <name>". Returns true when nothing is in the way.
+auto reportOutputBlockers(const filesystem::path& outputDir) -> bool
+{
+    bool isClear = true;
+    const auto writer = outputWriterVersion(outputDir);
+    if (!writer.empty() && versionNumbers(writer) > versionNumbers(PG_FULL_VERSION)) {
+        spdlog::critical("PGOUTPUT newer {}", writer);
+        isClear = false;
+    }
+
+    for (const auto& name : PGPatcher::unknownOutputEntries(outputDir)) {
+        spdlog::critical("PGOUTPUT unknown {}", StringUtil::utf16toUTF8(name.wstring()));
+        isClear = false;
+    }
+
+    return isClear;
 }
 
 // Same values as the real GUI's own initLogger (PGPatcher/src/main.cpp:68-69) -- not shared/
@@ -521,6 +572,13 @@ int mainRunner(PGToolsCLIArgs& args)
     if (args.GenDiffBlocks.subCommand->parsed())
         return runGenDiffBlocks(args.GenDiffBlocks) ? 0 : 1;
 
+    if (args.CheckOutput.subCommand->parsed()) {
+        if (!reportOutputBlockers(filesystem::absolute(args.CheckOutput.output)))
+            return EXIT_OUTPUT_BLOCKED;
+        spdlog::info("PGOUTPUT ok");
+        return 0;
+    }
+
     // Check if patch subcommand was used
     if (args.Patch.subCommand->parsed()) {
         // Get current time to compare later
@@ -529,6 +587,16 @@ int mainRunner(PGToolsCLIArgs& args)
 
         args.Patch.source = filesystem::absolute(args.Patch.source);
         args.Patch.output = filesystem::absolute(args.Patch.output);
+
+        // First, before anything is read or written: never build on top of an output that cannot be cleared.
+        if (!reportOutputBlockers(args.Patch.output)) {
+            spdlog::critical("The old output cannot be cleared, so nothing was built and nothing was deleted.");
+            return EXIT_OUTPUT_BLOCKED;
+        }
+
+        const auto processingSettings = readProcessingSettings(args.Patch.cfgDir);
+        const bool multithreading = args.multithreading && processingSettings.multithread;
+        const bool isPGLiteMode = processingSettings.isPGLiteMode && args.Patch.patchers.contains("truepbr");
 
         // BSA-inclusive scanning RE-ENABLED here after a real investigation (see this repo's own
         // docs -- vortex-collection-tools/docs/reference-pgpatcher-internals.md has the full story).
@@ -551,10 +619,12 @@ int mainRunner(PGToolsCLIArgs& args)
         // Check if GPU needs to be initialized
         if (!pgd3D.initGPU()) {
             spdlog::critical("Failed to initialize GPU. Exiting.");
+            return 1;
         }
 
         if (!pgd3D.initShaders()) {
             spdlog::critical("Failed to initialize internal shaders. Exiting.");
+            return 1;
         }
 
         // Create output directory
@@ -572,8 +642,10 @@ int mainRunner(PGToolsCLIArgs& args)
             exit(1);
         }
 
-        // delete existing output
-        PGPatcher::deleteOutputDir();
+        // delete existing output. A refusal or a failed delete ends the run: carrying on would build on top of the
+        // old files (it used to, and then failed much later on the first mesh that already existed).
+        if (!PGPatcher::deleteOutputDir())
+            return EXIT_OUTPUT_BLOCKED;
 
         // Plugin initialization -- REQUIRED for mesh-use detection to work AT ALL. Confirmed missing
         // from this subcommand entirely until now, and confirmed live (2026-08-20) via a full traced
@@ -591,7 +663,7 @@ int mainRunner(PGToolsCLIArgs& args)
         // more systemic explanation for real content mismatches than the single-mesh mod-priority
         // finding below. Mirrors the real GUI's own unconditional setup exactly (PGPatcher/src/
         // main.cpp:370-380, called before its own mod-manager init, same ordering used here).
-        PGPlugin::initialize(bg, exePath);
+        PGPlugin::initialize(bg, exePath, processingSettings.pluginLang);
         PGPlugin::populateObjs(args.Patch.output / "PGPatcher.esp");
 
         // Mod manager setup -- REQUIRED for `patch` to make the same mod-priority-aware conflict
@@ -632,19 +704,24 @@ int mainRunner(PGToolsCLIArgs& args)
         // Init file map -- BSA-inclusive now too, matching the real GUI. See the comment on this
         // subcommand's own PGDirectory construction above for the full story on why this was
         // reverted and then safely restored.
-        pgd.populateFileMap(true);
+        pgd.populateFileMap(true, multithreading);
+
+        // The GUI's own pre-flight check.
+        if (pgd.isFile("vramroutput.tmp")) {
+            spdlog::critical("Please disable VRAMr output mod before running PGPatcher.");
+            return 1;
+        }
 
         // Map files -- now applies the real mesh blocklist/allowlist/vanillaBSAList from
         // settings.json (readProcessingSettings's own comment has the full story). This was
         // completely unfiltered before (every {} below), meaning meshes/actors, meshes/lod,
         // meshes/markers etc. all got processed by the real save pipeline that BSA-inclusion alone
         // stalled -- a live suspect for that hang, independent of BSAs entirely.
-        const auto processingSettings = readProcessingSettings(args.Patch.cfgDir);
         pgd.mapFiles(processingSettings.blockList,
                     processingSettings.allowList,
                     processingSettings.textureMaps,
                     processingSettings.vanillaBSAList,
-                    args.multithreading);
+                    multithreading);
 
         // Split patchers into names and options
         unordered_map<string, unordered_map<string, string>> patcherDefs;
@@ -718,9 +795,11 @@ int mainRunner(PGToolsCLIArgs& args)
             PatcherMeshShaderComplexMaterial::loadOptions(patcherDefs["complexmaterial"]);
         }
         if (patcherDefs.contains("truepbr")) {
-            PatcherMeshShaderTruePBR::loadStatics(pgd.pbrJSONs(), args.multithreading);
+            PatcherMeshShaderTruePBR::loadStatics(pgd.pbrJSONs(), multithreading);
+            PatcherMeshShaderTruePBR::loadOptions(true, processingSettings.enableModDevMode);
             PatcherMeshShaderTruePBR::loadOptions(patcherDefs["truepbr"]);
         }
+        PatcherMeshPreStockMarker::loadOptions(isPGLiteMode);
         if (patcherDefs.contains("parallaxtocm")) {
             PatcherTextureHookConvertToCM::initShader();
         }
@@ -744,20 +823,26 @@ int mainRunner(PGToolsCLIArgs& args)
         }
 
         PGPatcher::loadPatchers(meshPatchers, texPatchers);
-        // checkAllowedRecTypes=true + the real allowedModelRecTypes now, matching the real GUI's own
-        // call exactly (PGPatcher/src/main.cpp:633-638) -- confirmed by reading it directly that the
-        // GUI hardcodes true here, while this subcommand previously left it at its own false default,
-        // meaning the allowedmodelrecordtypes setting.json field was silently ignored entirely.
-        PGPatcher::patchMeshes(args.multithreading,
+
+        // As the GUI does before patching: mods that modrules.json has never seen, and that bring something to
+        // patch, are switched on and ranked above the others.
+        pgd.waitForCMClassification();
+        pgd.waitForMeshMapping();
+        pgmm.updateStateFromModlist(false);
+
+        // The same arguments as the GUI's own call: its record types, its BodySlide ShapeData switch and its
+        // "only DynDOLOD files" (PGLite) mode.
+        PGPatcher::patchMeshes(multithreading,
                                args.Patch.considerAllMeshes,
                                processingSettings.allowedModelRecTypes,
                                true,
                                false,
-                               false,
-                               {},
-                               {},
+                               processingSettings.shouldPatchShapeData,
+                               isPGLiteMode,
+                               { },
+                               { },
                                patcherDefs.contains("recalculatebounds"));
-        PGPatcher::patchTextures(args.multithreading);
+        PGPatcher::patchTextures(multithreading);
 
         // Saving plugins / diff JSON -- REQUIRED, confirmed missing entirely until now. This
         // subcommand never called PGPlugin::savePlugin() or saved ParallaxGen_Diff.json at all, so a
@@ -772,11 +857,35 @@ int mainRunner(PGToolsCLIArgs& args)
             spdlog::info("Waiting for files to finish saving...");
             PGGlobals::fileSaver().waitForCompletion();
         }
-        if (PGPatcher::isOutputEmpty()) {
+        // A failed patch pass saves no plugin, as in the GUI. main() logs the reason and returns 1.
+        if (ExceptionHandler::hasException())
+            return 1;
+
+        if (PGPatcher::isOutputEmpty() && !PGPlugin::hasModifiedRecords()) {
             spdlog::warn("Output directory is empty. No files were generated.");
         } else {
             spdlog::info("Saving Plugins");
             PGPlugin::savePlugin(args.Patch.output, PGPlugin::ESMMode::PGPatcherOnly);
+
+            if (isPGLiteMode) {
+                // PGPatcher_Stock.json, as the GUI writes it (PGPatcher/src/main.cpp, "SAVING PLUGINS"). The
+                // dynamic cubemap is deployed below, not generated, so it is not listed.
+                vector<filesystem::path> generatedTextures;
+                const auto texturesDir = args.Patch.output / "textures";
+                if (filesystem::is_directory(texturesDir)) {
+                    for (const auto& entry : filesystem::recursive_directory_iterator(texturesDir)) {
+                        if (!entry.is_regular_file())
+                            continue;
+
+                        const filesystem::path relPath = StringUtil::toLowerASCII(
+                            entry.path().lexically_relative(args.Patch.output).wstring());
+                        if (relPath != PatcherMeshShaderComplexMaterial::s_dynCubemapPath)
+                            generatedTextures.push_back(relPath);
+                    }
+                }
+                PGPlugin::saveStockRecords(args.Patch.output, generatedTextures);
+                pgd.addGeneratedFile(PGPlugin::stockRecordsFile);
+            }
         }
 
         // Finalize step
@@ -873,7 +982,10 @@ int mainRunner(PGToolsCLIArgs& args)
         // so this subcommand's own conflict/shader data would never reflect real plugin-driven
         // AlternateTextures overrides, just each mesh's own base textures. Mirrors the real GUI's own
         // unconditional setup exactly (PGPatcher/src/main.cpp:370-380).
-        PGPlugin::initialize(bg, exePath);
+        const auto processingSettings = readProcessingSettings(args.Conflicts.cfgDir);
+        const bool multithreading = args.multithreading && processingSettings.multithread;
+
+        PGPlugin::initialize(bg, exePath, processingSettings.pluginLang);
         PGPlugin::populateObjs(args.Conflicts.output / "PGPatcher.esp");
 
         // Mod manager setup -- Vortex only for now. The director's own real install (this
@@ -905,12 +1017,11 @@ int mainRunner(PGToolsCLIArgs& args)
         // live this was the source of a real mesh-count mismatch against the director's own real
         // PGPatcher run (141,910 unfiltered vs. his real 108,705 after his own blocklist, mostly his
         // added `*\actors\*` entry) -- this was never about BSAs at all, a separate pre-existing gap.
-        const auto processingSettings = readProcessingSettings(args.Conflicts.cfgDir);
         pgd.mapFiles(processingSettings.blockList,
                     processingSettings.allowList,
                     processingSettings.textureMaps,
                     processingSettings.vanillaBSAList,
-                    args.multithreading);
+                    multithreading);
 
         // Register only the requested shader (+ shader-transform) patchers. Deliberately simpler
         // than `patch`'s own patcherDefs mechanism -- no per-patcher bracket-syntax options parsing,
@@ -937,7 +1048,7 @@ int mainRunner(PGToolsCLIArgs& args)
             PatcherMeshShaderComplexMaterial::loadOptions(complexMaterialOptions);
         }
         if (args.Conflicts.patchers.contains("truepbr")) {
-            PatcherMeshShaderTruePBR::loadStatics(pgd.pbrJSONs(), args.multithreading);
+            PatcherMeshShaderTruePBR::loadStatics(pgd.pbrJSONs(), multithreading);
             unordered_map<string, string> truePBROptions;
             PatcherMeshShaderTruePBR::loadOptions(truePBROptions);
         }
@@ -952,14 +1063,17 @@ int mainRunner(PGToolsCLIArgs& args)
         // checkAllowedRecTypes=true + the real allowedModelRecTypes, matching the real GUI's own call
         // (see `patch` subcommand's own identical comment above) -- previously always false/empty
         // here too, silently ignoring the allowedmodelrecordtypes setting.json field.
-        PGPatcher::patchMeshes(args.multithreading,
+        // All record types, whatever the PGLite setting says: the ranking this scan feeds (modrules.json) also
+        // orders the mods PGLite patches in game, so every conflict has to show. The ShapeData switch is honoured.
+        PGPatcher::patchMeshes(multithreading,
                                args.Conflicts.considerAllMeshes,
                                processingSettings.allowedModelRecTypes,
                                true,
                                false,
+                               processingSettings.shouldPatchShapeData,
                                false,
-                               {},
-                               {},
+                               { },
+                               { },
                                false,
                                true);
 
@@ -1107,6 +1221,11 @@ void addArguments(CLI::App& app,
     args.Conflicts.subCommand->add_flag("--consider-allmeshes",
                                         args.Conflicts.considerAllMeshes,
                                         "Consider all meshes, even those not in plugins, for patching");
+
+    args.CheckOutput.subCommand = app.add_subcommand(
+        "checkoutput",
+        "Say whether patch could clear an output folder. Reads only. Exit code 0 when it could, 3 when it could not.");
+    args.CheckOutput.subCommand->add_option("--output", args.CheckOutput.output, "Output directory")->required();
 
     args.GenDiffBlocks.subCommand = app.add_subcommand("gendiffblocks",
                                                        "Record the stock state of pre-patched meshes in PG_STOCK extra "

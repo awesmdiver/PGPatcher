@@ -3,6 +3,7 @@
 #include "Runtime.hpp"
 
 #include "ClassificationCache.hpp"
+#include "ConsoleCommands.hpp"
 #include "Environment.hpp"
 #include "Hooks.hpp"
 #include "LightPlacerBridge.hpp"
@@ -26,6 +27,7 @@
 #include "util/Logger.hpp"
 #include "util/StringUtil.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <exception>
@@ -143,6 +145,13 @@ std::optional<std::string> Runtime::disableReason() const
     return m_disableReason;
 }
 
+void Runtime::setMenuKeyEnabled(bool isEnabled)
+{
+    // Runtime only, as PGLite.ini stays the player's: the plugin that turned the key off says so again every session.
+    if (m_isMenuKeyEnabled.exchange(isEnabled) != isEnabled)
+        Logger::info("Another plugin {} the menu key", isEnabled ? "enabled" : "disabled");
+}
+
 Runtime::Status Runtime::status() const
 {
     Status status;
@@ -205,8 +214,11 @@ void Runtime::onMessage(SKSE::MessagingInterface::Message* message)
 
     // The menu's hooks draw the loading line into the frames presented during the wait below.
     runtime.m_menu = std::make_unique<Menu>(runtime);
-    if (!Hooks::install(*runtime.m_menu))
+    if (Hooks::install(*runtime.m_menu))
+        runtime.m_installedMenu = runtime.m_menu.get();
+    else
         runtime.m_menu.reset();
+    ConsoleCommands::install();
 
     // This message comes on the thread that loaded the data, while the main thread waits for the load and opens the
     // main menu the moment it completes, and a loading-screen thread presents frames. The work is done here, on the
@@ -642,8 +654,8 @@ void Runtime::prepareEnvironment()
     // The cache is the process's observer: the classifications of the mesh reading pass, the registrations the
     // texture hooks make, which reach the texture generator through it, and the texture files a patch could not read,
     // which keep that patch from being kept (Family::bytes).
-    m_cache.setHookRegistrationListener([this](PGRunObserver::HookKind kind, const std::filesystem::path& texPath) {
-        m_textures.noteRegistration(kind, texPath);
+    m_cache.setHookRegistrationListener([](PGRunObserver::HookKind kind, const std::filesystem::path& texPath) {
+        TextureGenerator::noteRegistration(kind, texPath);
     });
     m_cache.setTextureReadFailureListener(
         [](const std::filesystem::path& texPath) { Family::noteTextureReadFailure(texPath); });
@@ -785,7 +797,12 @@ bool Runtime::apply(const PGParams& requestedParams,
             return true;
         }
 
-        buildEnvironment([this](const char* stage) { m_stage = stage; }, { });
+        // A session that started disabled has neither the GPU nor the observer: the Apply that enables it prepares them
+        // before its build, as the start does.
+        if (PGGlobals::isPGD3DSet())
+            buildEnvironment([this](const char* stage) { m_stage = stage; }, { });
+        else
+            prepareEnvironment();
 
         m_stage = "pglite.stages.planningMeshes";
         auto plan = std::make_unique<Plan>(++m_planGeneration);
@@ -816,10 +833,50 @@ bool Runtime::apply(const PGParams& requestedParams,
     return true;
 }
 
+std::filesystem::path Runtime::originalMeshPath(const RE::TESModel& model)
+{
+    auto path = Uses::normalizedModelPath(model.GetModel());
+    if (path.empty())
+        return path;
+
+    // A record PGLite pointed at a variant path names a member of the family of its original file.
+    const std::shared_lock lock(m_pipelineLock);
+    const auto* const target = m_plan ? m_plan->target(pathString(path)) : nullptr;
+    if (target && target->family)
+        return target->family->basePaths.at(target->pathIndex);
+
+    return path;
+}
+
+Runtime::BlockListChange Runtime::setMeshBlocked(const std::filesystem::path& meshPath,
+                                                 bool isBlocked)
+{
+    const auto mesh = meshPath.wstring();
+    // The rules match without case (PGDirectory::checkGlobMatchInVector), so a rule of the mesh can have any.
+    const auto isRuleOfMesh = [&mesh](const std::wstring& rule) { return StringUtil::asciiFastIEquals(rule, mesh); };
+
+    const std::scoped_lock lock(m_stateMutex);
+    auto blockList = m_params.processing.blockList;
+    if (isBlocked) {
+        if (std::ranges::any_of(blockList, isRuleOfMesh))
+            return BlockListChange::Unchanged;
+
+        blockList.push_back(mesh);
+    } else if (!std::erase_if(blockList, isRuleOfMesh)) {
+        return BlockListChange::Unchanged;
+    }
+
+    if (!Settings::writeBlockList(blockList, m_params))
+        return BlockListChange::NotWritten;
+
+    m_params.processing.blockList = std::move(blockList);
+    return isBlocked ? BlockListChange::Added : BlockListChange::Removed;
+}
+
 std::shared_ptr<const std::vector<std::byte>> Runtime::bytesFor(const std::string& path,
                                                                 SourceStream& source)
 {
-    const auto readOriginal = [&path, &source]() -> std::shared_ptr<const std::vector<std::byte>> {
+    const auto readOriginal = [&path, &source] -> std::shared_ptr<const std::vector<std::byte>> {
         auto bytes = std::make_shared<std::vector<std::byte>>();
         const std::scoped_lock sourceLock(source.mutex);
         if (!source.stream || !Resources::readStream(*source.stream, *bytes)) {
@@ -835,7 +892,7 @@ std::shared_ptr<const std::vector<std::byte>> Runtime::bytesFor(const std::strin
             return readOriginal();
 
         const std::shared_lock lock(m_pipelineLock);
-        auto* const target = m_plan ? m_plan->target(path) : nullptr;
+        const auto* const target = m_plan ? m_plan->target(path) : nullptr;
         if (target && target->family && !target->family->sources.empty() && !disableReason()) {
             auto bytes = target->family->bytes(target->member, target->pathIndex, m_textureSets, m_plan->generation());
             // The textures the patch registered with the texture hooks are served before the engine parses the mesh

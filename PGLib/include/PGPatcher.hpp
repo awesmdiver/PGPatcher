@@ -160,9 +160,11 @@ public:
      * @param checkAllowedRecTypes when true, a use of a record type not in allowedModelRecTypes is skipped and the
      * original mesh is kept for it
      * @param excludeFacegens whether to skip patching facegen meshes
+     * @param shouldPatchShapeData whether to patch the BodySlide ShapeData meshes, in PGLite mode as well
      * @param isPGLiteMode when true, only what the 3rd party tools read is patched: the uses of the record types
-     * DynDOLOD scans (PGPlugin::dynDOLODRecTypeSet, within allowedModelRecTypes when those are checked) and the
-     * BodySlide ShapeData meshes. Facegen meshes, meshes without such a use and forceBasePatch are left out.
+     * DynDOLOD scans (PGPlugin::dynDOLODRecTypeSet, within allowedModelRecTypes when those are checked), and the
+     * BodySlide ShapeData meshes when shouldPatchShapeData is set. Facegen meshes, meshes without such a use and
+     * forceBasePatch are left out.
      * @param progressCallback receives (completed, total) counts of the current stage
      * @param stageCallback invoked when a new stage starts. When a previous output is updated, every mesh is
      * evaluated before patching and the progress callback counts that evaluation first, so the stages are reported
@@ -179,6 +181,7 @@ public:
                             const std::unordered_set<PGPlugin::ModelRecordType>& allowedModelRecTypes = { },
                             const bool& checkAllowedRecTypes = false,
                             const bool& excludeFacegens = false,
+                            const bool& shouldPatchShapeData = false,
                             const bool& isPGLiteMode = false,
                             const std::function<void(size_t,
                                                      size_t)>& progressCallback = { },
@@ -241,12 +244,22 @@ public:
      * Nothing is deleted, and a critical error is logged, when the directory holds anything PGPatcher did not create
      * (meta.ini is tolerated).
      *
+     * @return false when the old output is still there (refused, or a delete failed). PGTools must stop then.
+     *
      * @param preOutput when true, the previous output zip is deleted as well
      * @param shouldKeepIncrementalOutput when true, the meshes, textures and calientetools folders and the update cache
      * are kept so the previous output can be updated incrementally
      */
-    static void deleteOutputDir(const bool& preOutput = true,
+    static bool deleteOutputDir(const bool& preOutput = true,
                                 const bool& shouldKeepIncrementalOutput = false);
+
+    /**
+     * @brief The top level entries of an output directory that make deleteOutputDir() refuse to clear it
+     *
+     * @param outputDir Directory to look at (read only)
+     * @return The names, sorted. Empty when the directory is missing, empty or holds only PGPatcher output.
+     */
+    [[nodiscard]] static std::vector<std::filesystem::path> unknownOutputEntries(const std::filesystem::path& outputDir);
 
     /**
      * @brief Checks whether the output directory holds no files other than meta.ini and the update cache
@@ -282,10 +295,11 @@ private:
     /**
      * @brief Patches one mesh for each of its plugin uses, saves the outputs and records them for the update cache
      *
-     * A mesh is skipped (Success) when its mod has meshes ignored, when it is a facegen mesh and those are excluded, or
-     * when nothing uses it and forceBasePatch is off. Facegen and BodySlide ShapeData meshes have no plugin uses and
-     * are patched for a dummy use. In PGLite mode (see patchMeshes()) facegen meshes and meshes without a use that
-     * passes the record type filter are skipped as well.
+     * A mesh is skipped (Success) when its mod has meshes ignored, when it is a facegen mesh and those are excluded,
+     * when it is a BodySlide ShapeData mesh and those are not patched, or when nothing uses it and forceBasePatch is
+     * off. Facegen and BodySlide ShapeData meshes have no plugin uses and are patched for a dummy use. In PGLite mode
+     * (see patchMeshes()) facegen meshes and meshes without a use that passes the record type filter are skipped as
+     * well.
      *
      * @param nifPath lower case relative path to the NIF file
      * @param setModelUsesQueue queue the plugin updates are posted to
@@ -298,6 +312,7 @@ private:
                                         const std::unordered_set<PGPlugin::ModelRecordType>& allowedModelRecTypes = { },
                                         const bool& checkAllowedRecTypes = false,
                                         const bool& excludeFacegens = false,
+                                        const bool& shouldPatchShapeData = false,
                                         const bool& isPGLiteMode = false,
                                         const bool& shouldRecalculateBounds = false,
                                         const bool& dryRun = false);
@@ -368,7 +383,7 @@ private:
     /**
      * @brief Patches one shape: a shader shared with other shapes is copied for it, then pre patchers, the winning
      * shader match (first enabled match of matches()) with its transform, post patchers, then the texture set is
-     * written back
+     * written back. A shape PGNIFUtil::isUntouchableShape() reports keeps its blocks and its alternate texture.
      *
      * @param nif mesh the shape belongs to
      * @param nifShape shape to patch

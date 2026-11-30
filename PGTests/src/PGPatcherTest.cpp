@@ -1,5 +1,6 @@
 #include "PGPatcher.hpp"
 
+#include "BSABuilder.hpp"
 #include "DDSBuilder.hpp"
 #include "FakeGame.hpp"
 #include "NIFBuilder.hpp"
@@ -14,6 +15,7 @@
 #include "TestUtil.hpp"
 #include "common/BethesdaGame.hpp"
 #include "patchers/PatcherMeshPostRestoreDefaultShaders.hpp"
+#include "patchers/PatcherMeshPreFixMeshLighting.hpp"
 #include "patchers/PatcherMeshPreFixTextureSlotCount.hpp"
 #include "patchers/PatcherMeshPreStockMarker.hpp"
 #include "patchers/PatcherMeshShaderComplexMaterial.hpp"
@@ -27,10 +29,13 @@
 #include "pgutil/PGTypes.hpp"
 #include "util/FileUtil.hpp"
 
+#include "Animation.hpp"
+#include "ExtraData.hpp"
 #include "Geometry.hpp"
 #include "NifFile.hpp"
 #include "Shaders.hpp"
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <spdlog/common.h>
 
 #include <cstddef>
@@ -40,6 +45,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -86,6 +93,23 @@ PatcherUtil::ShaderPatcherMatch shaderMatch(const std::shared_ptr<PGModManager::
     match.match.matchedPath = path;
     match.shaderTransformTo = transformTo;
     return match;
+}
+
+/// @brief Everything about a shape a patcher could change: its material, the blocks it uses and its extra data.
+nlohmann::json shapeState(nifly::NifFile& nif,
+                          nifly::NiShape& shape)
+{
+    auto state = PatcherMeshPreStockMarker::captureStock(nif, shape);
+    state["shader_block"] = shape.ShaderPropertyRef()->index;
+    state["texture_set_block"] = nif.GetShader(&shape)->TextureSetRef()->index;
+    state["alpha_block"] = shape.AlphaPropertyRef()->index;
+    state["extra_data"] = shape.extraDataRefs.GetSize();
+
+    const auto* const marker = PatcherMeshPreStockMarker::findMarker(nif, shape);
+    if (marker)
+        state["marker"] = marker->stringData.get();
+
+    return state;
 }
 
 /**
@@ -174,6 +198,7 @@ protected:
 
         PatcherUtil::PatcherMeshSet meshPatchers;
         meshPatchers.prePatchers.emplace_back(PatcherMeshPreStockMarker::factory());
+        meshPatchers.prePatchers.emplace_back(PatcherMeshPreFixMeshLighting::factory());
         meshPatchers.prePatchers.emplace_back(PatcherMeshPreFixTextureSlotCount::factory());
         meshPatchers.shaderPatchers.emplace(PatcherMeshShaderDefault::shaderType(),
                                             PatcherMeshShaderDefault::factory());
@@ -187,11 +212,13 @@ protected:
 
     void TearDown() override
     {
+        PatcherMeshPreStockMarker::loadOptions(false);
         PGGlobals::fileSaver().waitForCompletion();
         PGRunCache::discard();
         PGRunCache::initialize(outDir() / PGRunCache::s_cacheFilename, false);
         PGPatcher::resetRunState();
         PGPatcher::loadPatchers(PatcherUtil::PatcherMeshSet(), PatcherUtil::PatcherTextureSet());
+        PGGlobals::setPGMM(nullptr);
         PGGlobals::setPGD3D(nullptr);
         PGGlobals::setPGD(nullptr);
     }
@@ -199,6 +226,33 @@ protected:
     [[nodiscard]] nifly::NifFile loadOutput(const std::filesystem::path& relPath) const
     {
         return PGNIFUtil::loadNIFFromBytes(FileUtil::fileBytes(outDir() / relPath), false);
+    }
+
+    /// @brief Runs a mesh through the shape pipeline for one plugin use.
+    static PGPatcher::MeshMeta runPipeline(nifly::NifFile& nif,
+                                           std::unordered_map<unsigned,
+                                                              PGTypes::TextureSet>& alternateTextures)
+    {
+        PGPatcher::MeshMeta meta;
+        std::unordered_set<unsigned> nonAltTexShapes;
+        const bool isProcessed = PGPatcher::processNIF(L"meshes\\pgtest\\ignored.nif",
+                                                       &nif,
+                                                       meta,
+                                                       PGPlugin::MeshUseAttributes(),
+                                                       false,
+                                                       FormKey(),
+                                                       PGPlugin::ModelRecordType::Unknown,
+                                                       alternateTextures,
+                                                       nonAltTexShapes);
+        EXPECT_TRUE(isProcessed);
+        return meta;
+    }
+
+    /// @brief Runs a mesh through the shape pipeline for one plugin use without alternate textures.
+    static PGPatcher::MeshMeta runPipeline(nifly::NifFile& nif)
+    {
+        std::unordered_map<unsigned, PGTypes::TextureSet> alternateTextures;
+        return runPipeline(nif, alternateTextures);
     }
 };
 
@@ -214,6 +268,7 @@ TEST_F(PGPatcherTest,
         false,
         true,
         { },
+        false,
         false,
         false,
         false,
@@ -361,6 +416,129 @@ TEST_F(PGPatcherTest,
 }
 
 TEST_F(PGPatcherTest,
+       AnIgnoredShapeComesOutOfThePipelineAsTheMeshShippedIt)
+{
+    // Every shape would get a stock marker, as with the "Only Generate DynDOLOD Files" option.
+    PatcherMeshPreStockMarker::loadOptions(true);
+
+    NIFBuilder builder;
+    auto& nif = builder.nif();
+    const auto stoneSlots = slots(L"textures\\pgtest\\stone.dds", L"textures\\pgtest\\stone_n.dds");
+
+    // The marker on the shape. Its PG_STOCK block and the other pre patchers would change it, and it matches the
+    // complex material.
+    auto* onShape = builder.addShape("OnShape", stoneSlots);
+    builder.addBooleanExtraData(onShape, "PG_IGNORE", true);
+    builder.lightingShader(onShape)->softlighting = 0.9F;
+    builder.textureSet(onShape)->textures.resize(3);
+    builder.addAlphaProperty(onShape, 4845, 64);
+    builder.addStringExtraData(onShape,
+                               PatcherMeshPreStockMarker::extraDataName,
+                               R"({"alpha_property": null, "textures": {"0": "textures\\pgtest\\wood.dds"}})");
+
+    // The marker on the shader. The post patcher would restore the default shader and clear the height map, which does
+    // not exist, from the alternate texture.
+    auto* onShader = builder.addShape("OnShader", stoneSlots, nifly::BSLSP_PARALLAX);
+    builder.addBooleanExtraData(builder.lightingShader(onShader), "PG_IGNORE", true);
+    builder.addAlphaProperty(onShader);
+
+    // A shape behind them gets the whole pipeline.
+    auto* plain = builder.addShape("Plain", stoneSlots);
+
+    auto onShaderAlternate = stoneSlots;
+    onShaderAlternate[3] = L"textures\\pgtest\\missing_p.dds";
+    std::unordered_map<unsigned, PGTypes::TextureSet> alternateTextures = { { 1, onShaderAlternate } };
+
+    const auto onShapeBefore = shapeState(nif, *onShape);
+    const auto onShaderBefore = shapeState(nif, *onShader);
+    const auto meta = runPipeline(nif, alternateTextures);
+
+    EXPECT_EQ(shapeState(nif, *onShape), onShapeBefore);
+    EXPECT_EQ(shapeState(nif, *onShader), onShaderBefore);
+    EXPECT_EQ(alternateTextures.at(1), onShaderAlternate);
+
+    // Both still show up in the conflict viewer metadata, with nothing applied.
+    ASSERT_EQ(meta.shapeMeta.size(), 3U);
+    for (size_t shapeIdx = 0; shapeIdx < 2; shapeIdx++) {
+        EXPECT_TRUE(meta.shapeMeta.at(shapeIdx).prePatchersApplied.empty());
+        EXPECT_TRUE(meta.shapeMeta.at(shapeIdx).postPatchersApplied.empty());
+        EXPECT_TRUE(meta.shapeMeta.at(shapeIdx).matches.empty());
+    }
+
+    EXPECT_EQ(builder.lightingShader(plain)->GetShaderType(), nifly::BSLSP_ENVMAP);
+    EXPECT_EQ(PGNIFUtil::textureSlots(&nif, plain)[5], L"textures\\pgtest\\stone_m.dds");
+    EXPECT_NE(PatcherMeshPreStockMarker::findMarker(nif, *plain), nullptr);
+}
+
+TEST_F(PGPatcherTest,
+       AnIgnoredShapeKeepsTheBlocksItSharesWithAPatchedShape)
+{
+    for (const bool isIgnoredFirst : { true, false }) {
+        NIFBuilder builder;
+        auto& nif = builder.nif();
+
+        // Shapes are patched in order, so the result must not depend on which of the two comes first.
+        nifly::BSTriShape* ignored = nullptr;
+        if (isIgnoredFirst)
+            ignored = builder.addShaderlessShape("Ignored");
+
+        auto* patched
+            = builder.addShape("Patched", slots(L"textures\\pgtest\\stone.dds", L"textures\\pgtest\\stone_n.dds"));
+        builder.textureSet(patched)->textures.resize(3);
+        builder.addAlphaProperty(patched, 4845, 64);
+
+        // Restoring the stock alpha threshold writes the alpha property of the patched shape.
+        builder.addStringExtraData(
+            patched, PatcherMeshPreStockMarker::extraDataName, R"({"alpha_property": {"threshold": 200}})");
+
+        if (!isIgnoredFirst)
+            ignored = builder.addShaderlessShape("Ignored");
+
+        ignored->ShaderPropertyRef()->index = patched->ShaderPropertyRef()->index;
+        ignored->AlphaPropertyRef()->index = patched->AlphaPropertyRef()->index;
+        builder.addBooleanExtraData(ignored, "PG_IGNORE", true);
+
+        const auto ignoredBefore = shapeState(nif, *ignored);
+        std::ignore = runPipeline(nif);
+
+        EXPECT_EQ(shapeState(nif, *ignored), ignoredBefore) << isIgnoredFirst;
+
+        EXPECT_NE(patched->ShaderPropertyRef()->index, ignored->ShaderPropertyRef()->index);
+        EXPECT_EQ(builder.lightingShader(patched)->GetShaderType(), nifly::BSLSP_ENVMAP);
+        EXPECT_EQ(builder.textureSet(patched)->textures.size(), 9U);
+        EXPECT_EQ(PGNIFUtil::textureSlots(&nif, patched)[5], L"textures\\pgtest\\stone_m.dds");
+        ASSERT_NE(nif.GetAlphaProperty(patched), nullptr);
+        EXPECT_EQ(nif.GetAlphaProperty(patched)->threshold, 200U);
+    }
+}
+
+TEST_F(PGPatcherTest,
+       AShapeThatCannotChangeWithoutChangingAnIgnoredShapeIsLeftAlone)
+{
+    NIFBuilder builder;
+    auto& nif = builder.nif();
+
+    // A shader with a controller stays shared, so every write to the first shape would reach the second one.
+    auto* tied = builder.addShape("Tied", slots(L"textures\\pgtest\\stone.dds", L"textures\\pgtest\\stone_n.dds"));
+    auto* ignored = builder.addShaderlessShape("Ignored");
+    ignored->ShaderPropertyRef()->index = tied->ShaderPropertyRef()->index;
+    builder.addBooleanExtraData(ignored, "PG_IGNORE", true);
+    auto controller = std::make_unique<nifly::BSLightingShaderPropertyFloatController>();
+    controller->targetRef.index = tied->ShaderPropertyRef()->index;
+    builder.lightingShader(tied)->controllerRef.index = nif.GetHeader().AddBlock(std::move(controller));
+
+    const auto tiedBefore = shapeState(nif, *tied);
+    const auto ignoredBefore = shapeState(nif, *ignored);
+    const auto meta = runPipeline(nif);
+
+    EXPECT_EQ(shapeState(nif, *tied), tiedBefore);
+    EXPECT_EQ(shapeState(nif, *ignored), ignoredBefore);
+    EXPECT_EQ(builder.lightingShader(tied)->GetShaderType(), nifly::BSLSP_DEFAULT);
+    ASSERT_EQ(meta.shapeMeta.size(), 2U);
+    EXPECT_TRUE(meta.shapeMeta.at(0).matches.empty());
+}
+
+TEST_F(PGPatcherTest,
        PatchMeshesHonorsTheFacegenAndRecordTypeFilters)
 {
     PGPatcher::patchMeshes(false, true, { }, false, true);
@@ -402,7 +580,10 @@ TEST_F(PGPatcherTest,
 
     // A file PGPatcher did not create stops the cleanup.
     TestUtil::writeFile(outDir() / L"readme.txt", "mine");
-    PGPatcher::deleteOutputDir(true, false);
+    EXPECT_EQ(PGPatcher::unknownOutputEntries(outDir()),
+              (std::vector<std::filesystem::path> { L"readme.txt" }));
+    // The refusal is reported to the caller, so PGTools can stop instead of building on top of the old output.
+    EXPECT_FALSE(PGPatcher::deleteOutputDir(true, false));
     EXPECT_TRUE(TestLog::contains(spdlog::level::critical, "Output directory has non-PGPatcher related files"));
     EXPECT_TRUE(std::filesystem::exists(outDir() / stonePath));
     EXPECT_TRUE(std::filesystem::exists(outDir() / L"PG_1.esp"));
@@ -420,8 +601,12 @@ TEST_F(PGPatcherTest,
     EXPECT_TRUE(std::filesystem::exists(outDir() / L"meta.ini"));
     EXPECT_FALSE(PGPatcher::isOutputEmpty());
 
-    // A full cleanup before a run leaves only the mod manager metadata.
-    PGPatcher::deleteOutputDir(true, false);
+    // A full cleanup before a run leaves only the mod manager metadata. Everything a 2.4.1 output holds is known.
+    TestUtil::writeFile(outDir() / PGPlugin::stockRecordsFile, "{}");
+    TestUtil::writeFile(outDir() / L"PGPatcher_Output.zip", "zip");
+    EXPECT_TRUE(PGPatcher::unknownOutputEntries(outDir()).empty());
+    EXPECT_TRUE(PGPatcher::deleteOutputDir(true, false));
+    EXPECT_FALSE(std::filesystem::exists(outDir() / PGPlugin::stockRecordsFile));
     EXPECT_FALSE(std::filesystem::exists(outDir() / L"meshes"));
     EXPECT_FALSE(std::filesystem::exists(outDir() / L"textures"));
     EXPECT_FALSE(std::filesystem::exists(outDir() / PGRunCache::s_cacheFilename));
@@ -496,6 +681,94 @@ TEST_F(PGPatcherTest,
     ASSERT_TRUE(std::filesystem::exists(outDir() / woodPath));
     EXPECT_EQ(shaderType(woodPath), nifly::BSLSP_PARALLAX);
     EXPECT_EQ(std::filesystem::last_write_time(outDir() / stonePath), stoneWritten);
+}
+
+TEST_F(PGPatcherTest,
+       MeshesOfAModWithIgnoredMeshesAreNotPatched)
+{
+    static constexpr const wchar_t* archivedPath = L"meshes\\pgignored\\archived.nif";
+    static constexpr const wchar_t* loosePath = L"meshes\\pgignored\\loose.nif";
+    static constexpr const wchar_t* keptPath = L"meshes\\pgignored\\kept.nif";
+
+    // A game with the same height mapped mesh in the archive of one mod and loose in two others, deployed by Vortex.
+    // The archive's mod ships the height map loose, so it is a known mod even without its archive.
+    const TestUtil::FakeGame fake;
+    for (const auto* texture : {
+             L"textures\\pgignored\\wood.dds",
+             L"textures\\pgignored\\wood_n.dds",
+             L"textures\\pgignored\\wood_p.dds",
+         }) {
+        TestUtil::DDSBuilder::writeDDS(fake.dataDir() / texture, 16, 16);
+    }
+    NIFBuilder builder;
+    builder.addShape("Shape", slots(L"textures\\pgignored\\wood.dds", L"textures\\pgignored\\wood_n.dds"));
+    const auto mesh = builder.bytes();
+    fake.addPlugin(L"ArchiveMod.esp");
+    TestUtil::BSABuilder archive;
+    archive.addFile("meshes\\pgignored\\archived.nif", mesh);
+    archive.write(fake.dataDir() / L"ArchiveMod.bsa");
+    fake.writeDataFile(loosePath, mesh);
+    fake.writeDataFile(keptPath, mesh);
+
+    const TestUtil::TempDir staging;
+    for (const auto* folder : { L"ArchiveMod-1-1-1", L"LooseMod-2-1-1", L"KeptMod-3-1-1" })
+        std::filesystem::create_directories(staging / folder);
+    nlohmann::json deployment;
+    deployment["stagingPath"] = TestUtil::pathToUTF8(staging.path());
+    deployment["files"] = nlohmann::json::array({
+        { { "relPath", "ArchiveMod.bsa" }, { "source", "ArchiveMod-1-1-1" } },
+        { { "relPath", "textures\\pgignored\\wood_p.dds" }, { "source", "ArchiveMod-1-1-1" } },
+        { { "relPath", "meshes\\pgignored\\loose.nif" }, { "source", "LooseMod-2-1-1" } },
+        { { "relPath", "meshes\\pgignored\\kept.nif" }, { "source", "KeptMod-3-1-1" } },
+    });
+    TestUtil::writeFile(fake.dataDir() / L"vortex.deployment.json", deployment.dump());
+    PGModManager pgmm(PGModManager::ModManagerType::Vortex);
+    pgmm.populateModFileMapVortex(fake.dataDir());
+    const auto archiveMod = pgmm.mod(L"ArchiveMod");
+    const auto looseMod = pgmm.mod(L"LooseMod");
+    ASSERT_NE(archiveMod, nullptr);
+    ASSERT_NE(looseMod, nullptr);
+    // A new mod with a height map is enabled (PGModManager::updateStateFromModlist()), and only the height maps of
+    // enabled mods are used.
+    archiveMod->isEnabled = true;
+    PGGlobals::setPGMM(&pgmm);
+
+    BethesdaGame game = fake.game();
+    PGDirectory pgd(&game, outDir());
+    pgd.populateFileMap(true, false);
+    pgd.mapFiles({ }, { }, { }, { }, false);
+    pgd.waitForMeshMapping();
+    PGGlobals::setPGD(&pgd);
+
+    const auto patch = [this, &pgd] {
+        std::filesystem::remove_all(outDir() / L"meshes");
+        pgd.clearGeneratedFiles();
+        PGPatcher::resetRunState();
+        PGPatcher::patchMeshes(false, true);
+        PGGlobals::fileSaver().waitForCompletion();
+    };
+    const auto isPatched = [this](const wchar_t* path) { return std::filesystem::exists(outDir() / path); };
+
+    // The meshes of the mod that deployed the archive and of the first loose mesh's mod are ignored.
+    archiveMod->areMeshesIgnored = true;
+    looseMod->areMeshesIgnored = true;
+    patch();
+    EXPECT_FALSE(isPatched(archivedPath));
+    EXPECT_FALSE(isPatched(loosePath));
+    EXPECT_TRUE(isPatched(keptPath));
+    EXPECT_FALSE(PGPatcher::patchMeta().contains(archivedPath));
+    EXPECT_FALSE(PGPatcher::patchMeta().contains(loosePath));
+
+    // With their meshes no longer ignored, both get the height map like the other one.
+    archiveMod->areMeshesIgnored = false;
+    looseMod->areMeshesIgnored = false;
+    patch();
+    EXPECT_TRUE(isPatched(archivedPath));
+    EXPECT_TRUE(isPatched(loosePath));
+    EXPECT_TRUE(isPatched(keptPath));
+
+    // The fixture's directory is the global one again before this one goes away.
+    PGGlobals::setPGD(m_pgd.get());
 }
 
 /**
@@ -633,7 +906,7 @@ protected:
                                                     bool shouldCheckRecTypes = false)
     {
         PGPatcher::patchMeshes(
-            false, false, recTypes, shouldCheckRecTypes, false, false, { }, { }, shouldRecalculateBounds);
+            false, false, recTypes, shouldCheckRecTypes, false, false, false, { }, { }, shouldRecalculateBounds);
         PGGlobals::fileSaver().waitForCompletion();
         return outDir() / L"PG_1.esp";
     }
@@ -900,32 +1173,44 @@ TEST_F(PGPatcherPGLiteModeTest,
 {
     ASSERT_EQ(PGPlugin::modelUses(staticPath).size(), 1U); // the plugin layer sees the master
     PatcherMeshPreStockMarker::loadOptions(true);
-    PGPatcher::patchMeshes(false, true, PGPlugin::defaultRecTypeSet(), true, false, true);
+    PGPatcher::patchMeshes(false, true, PGPlugin::defaultRecTypeSet(), true, false, false, true);
     PGGlobals::fileSaver().waitForCompletion();
 
-    // The static's mesh and the ShapeData mesh are written, their shapes with the block of their stock state.
+    // The static's mesh is written, its shape with the block of its stock state.
     ASSERT_TRUE(std::filesystem::exists(outDir() / staticPath));
     EXPECT_TRUE(hasMarker(staticPath));
-    ASSERT_TRUE(std::filesystem::exists(outDir() / shapeDataPath));
-    EXPECT_TRUE(hasMarker(shapeDataPath));
 
     // The armor addon's mesh, the facegen head and the unused mesh (forceBasePatch or not) are not what the tools
-    // read.
+    // read. The ShapeData mesh is left to its own option, which is off.
     EXPECT_FALSE(std::filesystem::exists(outDir() / addonPath));
     EXPECT_FALSE(std::filesystem::exists(outDir() / facegenPath));
     EXPECT_FALSE(std::filesystem::exists(outDir() / unusedPath));
+    EXPECT_FALSE(std::filesystem::exists(outDir() / shapeDataPath));
 
     // The diff lists the written meshes only.
     const auto diff = PGPatcher::diffJSON();
-    EXPECT_EQ(diff.size(), 2U) << diff.dump();
+    EXPECT_EQ(diff.size(), 1U) << diff.dump();
     EXPECT_TRUE(diff.contains(TestUtil::pathToUTF8(staticPath)));
+}
+
+TEST_F(PGPatcherPGLiteModeTest,
+       PGLiteModePatchesTheShapeDataWhenItsOptionIsOn)
+{
+    PatcherMeshPreStockMarker::loadOptions(true);
+    PGPatcher::patchMeshes(false, false, PGPlugin::defaultRecTypeSet(), true, false, true, true);
+    PGGlobals::fileSaver().waitForCompletion();
+
+    ASSERT_TRUE(std::filesystem::exists(outDir() / staticPath));
+    ASSERT_TRUE(std::filesystem::exists(outDir() / shapeDataPath));
+    EXPECT_TRUE(hasMarker(shapeDataPath));
+    EXPECT_FALSE(std::filesystem::exists(outDir() / addonPath));
 }
 
 TEST_F(PGPatcherPGLiteModeTest,
        PGLiteModeKeepsTheAllowedRecordTypes)
 {
     // Statics are not allowed, so only the ShapeData mesh is written.
-    PGPatcher::patchMeshes(false, false, { PGPlugin::ModelRecordType::ArmorAddon }, true, false, true);
+    PGPatcher::patchMeshes(false, false, { PGPlugin::ModelRecordType::ArmorAddon }, true, false, true, true);
     PGGlobals::fileSaver().waitForCompletion();
     EXPECT_FALSE(std::filesystem::exists(outDir() / staticPath));
     EXPECT_FALSE(std::filesystem::exists(outDir() / addonPath));
@@ -933,9 +1218,21 @@ TEST_F(PGPatcherPGLiteModeTest,
 }
 
 TEST_F(PGPatcherPGLiteModeTest,
+       TheShapeDataIsNotPatchedWhenItsOptionIsOff)
+{
+    // Not even when every mesh is forced through the base patch.
+    PGPatcher::patchMeshes(false, true, PGPlugin::defaultRecTypeSet(), true, false, false, false);
+    PGGlobals::fileSaver().waitForCompletion();
+    EXPECT_TRUE(std::filesystem::exists(outDir() / staticPath));
+    EXPECT_TRUE(std::filesystem::exists(outDir() / facegenPath));
+    EXPECT_FALSE(std::filesystem::exists(outDir() / shapeDataPath));
+    EXPECT_FALSE(PGPatcher::patchMeta().contains(shapeDataPath));
+}
+
+TEST_F(PGPatcherPGLiteModeTest,
        TheRegularRunWritesNoStockBlocksOnPluginMeshes)
 {
-    PGPatcher::patchMeshes(false, false, PGPlugin::defaultRecTypeSet(), true, false, false);
+    PGPatcher::patchMeshes(false, false, PGPlugin::defaultRecTypeSet(), true, false, true, false);
     PGGlobals::fileSaver().waitForCompletion();
     ASSERT_TRUE(std::filesystem::exists(outDir() / staticPath));
     EXPECT_FALSE(hasMarker(staticPath));

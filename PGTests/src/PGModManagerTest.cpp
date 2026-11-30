@@ -133,6 +133,63 @@ TEST(PGModManagerTest,
 }
 
 TEST(PGModManagerTest,
+     ModStatesKeepTheSavedStateThatSetModStatesRestores)
+{
+    using ModState = PGModManager::ModState;
+
+    PGModManager pgmm(ModManagerType::None);
+    pgmm.loadJSON({
+        { "ModA", { { "priority", 2 }, { "enabled", true } } },
+        { "ModB", { { "priority", 1 }, { "enabled", true }, { "meshesignored", true } } },
+    });
+    const auto modA = pgmm.mod(L"ModA");
+    const auto modB = pgmm.mod(L"ModB");
+    modB->hasMeshes = true;
+    modB->shaders = { PGEnums::ShapeShader::VanillaParallax };
+
+    const auto saved = pgmm.modStates();
+    ASSERT_EQ(saved.size(), 2U);
+    EXPECT_EQ(saved.at(L"ModA"), (ModState { .isEnabled = true, .priority = 2, .areMeshesIgnored = false }));
+    EXPECT_EQ(saved.at(L"ModB"), (ModState { .isEnabled = true, .priority = 1, .areMeshesIgnored = true }));
+
+    // The conflict manager changes the mods live while the list is edited: ModA's meshes are ignored, ModB is disabled
+    // and moved. The saved copy does not follow, so the edits show against it.
+    modA->areMeshesIgnored = true;
+    modB->isEnabled = false;
+    modB->priority = 5;
+    EXPECT_FALSE(saved.at(L"ModA").areMeshesIgnored);
+    EXPECT_TRUE(saved.at(L"ModB").isEnabled);
+    EXPECT_NE(pgmm.modStates(), saved);
+    EXPECT_EQ(pgmm.modStates().at(L"ModA"), (ModState { .isEnabled = true, .priority = 2, .areMeshesIgnored = true }));
+
+    // Discarding the edits sets the saved copy back, and leaves everything else of the mods alone.
+    pgmm.setModStates(saved);
+    EXPECT_EQ(pgmm.modStates(), saved);
+    EXPECT_FALSE(modA->areMeshesIgnored);
+    EXPECT_TRUE(modB->isEnabled);
+    EXPECT_EQ(modB->priority, 1);
+    EXPECT_TRUE(modB->areMeshesIgnored);
+    EXPECT_TRUE(modB->hasMeshes);
+    EXPECT_EQ(modB->shaders, (std::set<PGEnums::ShapeShader> { PGEnums::ShapeShader::VanillaParallax }));
+    EXPECT_FALSE(modA->isNew);
+
+    // Names that are not known are skipped, and mods missing from the map keep their state.
+    pgmm.setModStates({
+        { L"Unknown", ModState { .isEnabled = true, .priority = 9, .areMeshesIgnored = true } },
+        { L"ModA", ModState { .isEnabled = false, .priority = -1, .areMeshesIgnored = true } },
+    });
+    EXPECT_EQ(pgmm.mod(L"Unknown"), nullptr);
+    EXPECT_EQ(pgmm.mods().size(), 2U);
+    EXPECT_EQ(pgmm.modStates().at(L"ModA"),
+              (ModState { .isEnabled = false, .priority = -1, .areMeshesIgnored = true }));
+    EXPECT_EQ(pgmm.modStates().at(L"ModB"), saved.at(L"ModB"));
+
+    // The saved state is what modrules.json gets.
+    EXPECT_EQ(pgmm.json()["ModA"]["meshesignored"], true);
+    EXPECT_EQ(pgmm.json()["ModA"]["enabled"], false);
+}
+
+TEST(PGModManagerTest,
      SortsByPriorityOrderShaderAndName)
 {
     PGModManager pgmm(ModManagerType::None);
@@ -744,6 +801,45 @@ TEST(PGModManagerTest,
 }
 
 TEST(PGModManagerTest,
+     VortexDeploymentMapsArchivesAtTheTopLevel)
+{
+    const TempDir dir;
+    const auto data = dir / L"Data";
+    const auto staging = dir / L"Staging";
+    for (const auto* folder : { L"ArchiveMod-10-1-1", L"MixedMod-11-1-1", L"ScriptMod-12-1-1" })
+        std::filesystem::create_directories(staging / folder);
+
+    nlohmann::json deployment;
+    deployment["stagingPath"] = TestUtil::pathToUTF8(staging);
+    deployment["files"] = nlohmann::json::array({
+        // A mod that ships nothing but an archive.
+        { { "relPath", "ArchiveMod.bsa" }, { "source", "ArchiveMod-10-1-1" } },
+        { { "relPath", "MixedMod - Textures.BSA" }, { "source", "MixedMod-11-1-1" } },
+        { { "relPath", "meshes\\mixed.nif" }, { "source", "MixedMod-11-1-1" } },
+        // Other files at the top level are not mapped, and the game loads no archive below the top level.
+        { { "relPath", "MixedMod.esp" }, { "source", "MixedMod-11-1-1" } },
+        { { "relPath", "scripts\\inner.bsa" }, { "source", "ScriptMod-12-1-1" } },
+    });
+    TestUtil::writeFile(data / L"vortex.deployment.json", deployment.dump());
+
+    PGModManager pgmm(ModManagerType::Vortex);
+    pgmm.populateModFileMapVortex(data);
+
+    ASSERT_EQ(pgmm.mods().size(), 2U);
+    const auto archiveMod = pgmm.mod(L"ArchiveMod");
+    const auto mixedMod = pgmm.mod(L"MixedMod");
+    ASSERT_NE(archiveMod, nullptr);
+    ASSERT_NE(mixedMod, nullptr);
+    EXPECT_EQ(archiveMod->folder, staging / L"ArchiveMod-10-1-1");
+    EXPECT_EQ(pgmm.modByFile(L"archivemod.bsa"), archiveMod);
+    EXPECT_EQ(pgmm.modByFile(L"mixedmod - textures.bsa"), mixedMod);
+    EXPECT_EQ(pgmm.modByFile(L"meshes\\mixed.nif"), mixedMod);
+    EXPECT_EQ(pgmm.modByFile(L"mixedmod.esp"), nullptr);
+    EXPECT_EQ(pgmm.modByFile(L"scripts\\inner.bsa"), nullptr);
+    EXPECT_EQ(pgmm.mod(L"ScriptMod"), nullptr);
+}
+
+TEST(PGModManagerTest,
      ModByFileSmartResolvesArchivedFilesThroughTheDirectory)
 {
     const TestUtil::FakeGame fake;
@@ -776,6 +872,45 @@ TEST(PGModManagerTest,
     pgmm.addShaderToModByFile(L"meshes\\unknown.nif", PGEnums::ShapeShader::TruePBR); // no mod, nothing happens
     EXPECT_EQ(pgmm.mod(L"TexMod")->shaders, (std::set<PGEnums::ShapeShader> { PGEnums::ShapeShader::ComplexMaterial }));
     EXPECT_TRUE(pgmm.mod(L"MeshMod")->shaders.empty());
+    PGGlobals::setPGD(nullptr);
+}
+
+TEST(PGModManagerTest,
+     ModByFileSmartResolvesArchivedFilesOfVortexMods)
+{
+    const TestUtil::FakeGame fake;
+    fake.addPlugin(L"Meshes.esp");
+    TestUtil::BSABuilder archive;
+    archive.addFile("meshes\\archived.nif", "NIF");
+    archive.addFile("textures\\archived.dds", "DDS");
+    archive.write(fake.dataDir() / L"Meshes.bsa");
+    fake.writeDataFile(L"meshes\\loose.nif", "x");
+    BethesdaGame game = fake.game();
+    PGDirectory pgd(&game, fake.gameDir() / L"out");
+    pgd.populateFileMap(true, false);
+
+    const TempDir staging;
+    std::filesystem::create_directories(staging / L"ArchiveMod-1-1-1");
+    std::filesystem::create_directories(staging / L"LooseMod-2-1-1");
+    nlohmann::json deployment;
+    deployment["stagingPath"] = TestUtil::pathToUTF8(staging.path());
+    deployment["files"] = nlohmann::json::array({
+        { { "relPath", "Meshes.bsa" }, { "source", "ArchiveMod-1-1-1" } },
+        { { "relPath", "meshes\\loose.nif" }, { "source", "LooseMod-2-1-1" } },
+    });
+    TestUtil::writeFile(fake.dataDir() / L"vortex.deployment.json", deployment.dump());
+    PGModManager pgmm(ModManagerType::Vortex);
+    pgmm.populateModFileMapVortex(fake.dataDir());
+
+    // The files in the archive belong to the mod that deployed the archive, so its meshes ignored setting and its
+    // shaders reach them.
+    PGGlobals::setPGD(&pgd);
+    EXPECT_EQ(pgmm.modByFileSmart(L"meshes\\archived.nif"), pgmm.mod(L"ArchiveMod"));
+    EXPECT_EQ(pgmm.modByFileSmart(L"textures\\archived.dds"), pgmm.mod(L"ArchiveMod"));
+    EXPECT_EQ(pgmm.modByFileSmart(L"meshes\\loose.nif"), pgmm.mod(L"LooseMod"));
+    pgmm.addShaderToModByFile(L"textures\\archived.dds", PGEnums::ShapeShader::VanillaParallax);
+    EXPECT_EQ(pgmm.mod(L"ArchiveMod")->shaders,
+              (std::set<PGEnums::ShapeShader> { PGEnums::ShapeShader::VanillaParallax }));
     PGGlobals::setPGD(nullptr);
 }
 

@@ -95,6 +95,20 @@ public:
         std::unordered_set<std::shared_ptr<Mod>, ModHash> nonShapeDataConflicts;
     };
 
+    /**
+     * @brief The state of a mod that the user sets in the conflict manager and modrules.json stores.
+     */
+    struct ModState {
+        /// @brief True if the mod is enabled (see Mod::isEnabled).
+        bool isEnabled = false;
+        /// @brief Patch priority (see Mod::priority).
+        int priority = -1;
+        /// @brief True if mesh files from this mod are excluded from patching.
+        bool areMeshesIgnored = false;
+
+        bool operator==(const ModState& other) const = default;
+    };
+
 private:
     std::unordered_map<std::wstring, std::shared_ptr<Mod>> m_modMap;
     std::unordered_map<std::filesystem::path, std::shared_ptr<Mod>> m_modFileMap;
@@ -265,6 +279,25 @@ public:
     nlohmann::json json();
 
     /**
+     * @brief Returns the state the user sets (enabled, priority, meshes ignored) of every known mod by name. The result
+     * is a copy, so later changes to the mods do not show in it.
+     *
+     * @return Map of mod names to their states.
+     */
+    [[nodiscard]] std::unordered_map<std::wstring,
+                                     ModState>
+    modStates() const;
+
+    /**
+     * @brief Sets the state the user sets of the named mods, for example back to what modStates() returned. Names
+     * that are not known are skipped, and mods missing from the map keep their state.
+     *
+     * @param states Map of mod names to the states to set.
+     */
+    void setModStates(const std::unordered_map<std::wstring,
+                                               ModState>& states) const;
+
+    /**
      * @brief Checks whether the given directory is a valid MO2 instance (contains modorganizer.ini).
      *
      * @param instanceDir Path to the MO2 instance directory.
@@ -370,7 +403,7 @@ public:
 
     /**
      * @brief Populates the mod file map from vortex.deployment.json in the given directory. Only files under the
-     * folders to map are mapped; mods that are not deployed anymore are forgotten.
+     * folders to map and the archives at the top level are mapped; mods that are not deployed anymore are forgotten.
      *
      * @param deploymentDir Directory holding vortex.deployment.json (the game's data folder).
      * @throws std::runtime_error if the manifest is missing or lacks the "files" or "stagingPath" field.

@@ -47,7 +47,7 @@ std::filesystem::path Settings::gameFolder()
                 return std::filesystem::current_path();
 
             if (length < buffer.size())
-                return std::filesystem::path(buffer.data(), buffer.data() + length).parent_path();
+                return std::filesystem::path(std::wstring_view(buffer.data(), length)).parent_path();
 
             buffer.resize(buffer.size() * 2);
         }
@@ -135,6 +135,28 @@ bool Settings::writeParams(const PGParams& params)
 
     try {
         params.writeJSON(settings["params"]);
+        FileUtil::saveJSON(settingsFile(), settings, true);
+    } catch (const std::exception& e) {
+        Logger::error("Unable to write settings.json: {}", e.what());
+        return false;
+    }
+
+    return true;
+}
+
+bool Settings::writeBlockList(const std::vector<std::wstring>& blockList,
+                              const PGParams& params)
+{
+    nlohmann::json settings;
+    if (!FileUtil::getJSON(settingsFile(), settings) || !settings.is_object())
+        settings = nlohmann::json::object();
+
+    try {
+        ensureParams(settings, params);
+        PGParams fileParams;
+        fileParams.readJSON(settings["params"]);
+        fileParams.processing.blockList = blockList;
+        fileParams.writeJSON(settings["params"]);
         FileUtil::saveJSON(settingsFile(), settings, true);
     } catch (const std::exception& e) {
         Logger::error("Unable to write settings.json: {}", e.what());

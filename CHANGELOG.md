@@ -2,6 +2,28 @@
 
 ## UNRELEASED
 
+## [2.4.1] - 2026-11-19
+
+- [Common] Fixed a crash when TruePBR patches a shape whose environment map scale is animated
+- [Common] TruePBR patcher now removes every shader animation from the shapes it patches
+- [Common] Updated RU and ZH_CN translations
+- [PGPatcher] Renamed the "Generate DynDOLOD Files" processing option to "Only Generate DynDOLOD Files (For PGLite Users)"
+- [PGLite] Fixed a Dear ImGui error box showing when hovering the checkbox of the first mod in the Conflict Manager
+
+## [2.4.0] - 2026-11-08
+
+- [PGPatcher] Fixed the conflict manager not noticing unsaved changes to the mod list (order, enabled, Ignore Meshes)
+- [PGPatcher] BodySlide ShapeData meshes are only patched with the new "Patch BodySlide ShapeData" processing option
+- [PGPatcher] Renamed the PGLite Mode processing option to "Generate DynDOLOD Files" and locked it behind PBR being enabled
+- [PGPatcher] Fixed "Recalculate Bounds" patcher making some meshes turn invisible
+- [PGLite] Added the `pgblock` and `pgallow` console commands to block selected meshes quicker
+- [PGLite] Ignore Meshes now also leaves the facegen heads of the mod unpatched, as PGPatcher does
+- [PGLite] Added `PGLite_Open`, `PGLite_Close`, `PGLite_IsMenuOpen` and `PGLite_SetHotkeyEnabled` DLL exports
+- [PGLite] Fixed certain patchers breaking after enabling PGLite with Apply in a session that started with it disabled
+- [Common] Fixed a possible crash when a PBR JSON entry with `"delete": true` removed a shape that a later entry of the same JSON also matched
+- [Common] Fixed `PG_IGNORE` only keeping the shader patchers away, those shapes will never be touched by any patcher now
+- [Common] Fixed a crash when a PBR JSON entry has a `texture`, `match_*`, `path_contains`, `nif_filter` or `rename` value that is the wrong type
+
 ## [2.3.1] - 2026-10-19
 
 - [Common] Updated RU localization
