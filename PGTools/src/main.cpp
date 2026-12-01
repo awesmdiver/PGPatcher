@@ -110,6 +110,8 @@ struct PGToolsCLIArgs {
     // the real GUI's own current (strict, error-level) behavior exactly -- never changes which
     // meshes get patched or what output gets written either way.
     bool relaxWeightValidation = false;
+    // For a caller whose user has logging turned off: no log file, no log folder, and old logs are left alone.
+    bool noLogFile = false;
 
     struct Patch {
         CLI::App* subCommand = nullptr;
@@ -306,11 +308,14 @@ constexpr unsigned MAX_LOG_FILES = 1000;
 // under trace). PGTools previously only ever configured spdlog's own default logger in place
 // (console-only, implicit) -- no file sink, no rotation, no stale-log cleanup -- so a real PGTools
 // run left no record on disk at all once the terminal scrolled past it, unlike every real GUI run.
-void initLogger(const filesystem::path& logpath, bool enableDebug, bool enableTrace)
+//
+// With writeLogFile false (--no-log-file) only the console sink is set up. Nothing on disk is created,
+// changed or deleted for logging, and the console output is the same.
+void initLogger(const filesystem::path& logpath, bool writeLogFile, bool enableDebug, bool enableTrace)
 {
     // delete old logs -- same "PGPatcher*.log" match as the GUI's own cleanup, so a PGTools run and
     // a GUI run pointed at the same log folder don't leave each other's stale files behind either.
-    if (filesystem::exists(logpath.parent_path())) {
+    if (writeLogFile && filesystem::exists(logpath.parent_path())) {
         try {
             for (const auto& entry : filesystem::directory_iterator(logpath.parent_path())) {
                 if (entry.is_regular_file() && entry.path().extension() == ".log"
@@ -327,8 +332,11 @@ void initLogger(const filesystem::path& logpath, bool enableDebug, bool enableTr
     auto consoleSink = make_shared<spdlog::sinks::stdout_color_sink_mt>();
     sinks.push_back(consoleSink);
 
-    auto fileSink = make_shared<spdlog::sinks::rotating_file_sink_mt>(logpath.wstring(), MAX_LOG_SIZE, MAX_LOG_FILES);
-    sinks.push_back(fileSink);
+    // The file sink creates the log folder and opens the file as soon as it is constructed.
+    if (writeLogFile) {
+        sinks.push_back(
+            make_shared<spdlog::sinks::rotating_file_sink_mt>(logpath.wstring(), MAX_LOG_SIZE, MAX_LOG_FILES));
+    }
 
     auto logger = make_shared<spdlog::logger>("PGTools", sinks.begin(), sinks.end());
 
@@ -1149,6 +1157,10 @@ void addArguments(CLI::App& app,
     app.add_flag("--shortcut",
                  args.shortcut,
                  "Keep pgtools running at the end (useful if you are running not in a terminal directly)");
+    app.add_flag("--no-log-file",
+                 args.noLogFile,
+                 "Write no log file: no log folder is created and existing logs are left alone. Console output is "
+                 "unchanged.");
     app.add_flag("--relax-weight-validation",
                  args.relaxWeightValidation,
                  "Log _0/_1 weight-variant mesh mismatches as warnings instead of errors -- does not "
@@ -1287,7 +1299,7 @@ auto main(int argC,
     const bool enableDebug = args.verbosity >= 1 || logProcessingSettings.enableDebugLogging;
     const bool enableTrace = args.verbosity >= 2 || logProcessingSettings.enableTraceLogging;
 
-    initLogger(exePath / "log" / "PGPatcher.log", enableDebug, enableTrace);
+    initLogger(exePath / "log" / "PGPatcher.log", !args.noLogFile, enableDebug, enableTrace);
 
     // Main Runner (Catches all exceptions)
     int returnCode = 0;
